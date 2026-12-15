@@ -109,7 +109,7 @@ STITCH_FOLD_CURV_WINDOW = 15           # fold window
 # AMBER relaxation
 RELAX_STIFFNESS = 10.0                 # restraint strength
 RELAX_MAX_OUTER_ITER = 20              # outer iterations
-MINIMIZATION_MAX_ITER = 0              # L-BFGS iterations
+MINIMIZATION_MAX_ITER = 5000           # L-BFGS iterations
 MINIMIZATION_TOLERANCE = 10.0          # tolerance (kJ/mol/nm)
 
 # Alignment geometry

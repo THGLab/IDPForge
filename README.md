@@ -282,9 +282,18 @@ python train.py --model_config_path configs/train.yml
 
 Sampling loops through three phases until the target is met:
 
-1. **Generate + Relax**: Calls `sample_ldr.py` to produce diffusion conformers, which are immediately relaxed via AMBER minimization (relax config loaded from `configs/sample.yml`).
-2. **Repair**: Checks each relaxed structure for D-amino acids (chirality) and broken HIS ring bonds. Applies fixes and re-relaxes if any repairs were made.
+1. **Generate + Relax**: Calls `sample_ldr.py` to produce diffusion conformers, which are immediately relaxed via AMBER minimization (Amber ff14SB by default; relax config loaded from `configs/sample.yml`).
+2. **Repair**: Checks each relaxed structure for D-amino acids (chirality). Restores the L-form and re-relaxes if any repairs were made.
 3. **Validate**: Runs unified validation checking chirality, bond integrity, clash score (adaptive smart threshold), and backbone topology (knot detection). Passing structures are renamed to `N_validated.pdb`.
+
+The sampling and relaxation settings are read from `configs/sample.yml`:
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `diffuse.inference_steps` | 40 | Number of sampling steps. `diffuse.n_tsteps` (200) must be divisible by it. |
+| `relax.forcefield` | `ff14SB` | Force field for the minimization: `ff14SB` or `amber99sb`. |
+| `relax.max_iterations` | 5000 | Maximum L-BFGS iterations per minimization attempt. |
+| `relax.max_outer_iterations` | 10 | Maximum number of minimization attempts. |
 
 With that, sampling scripts are provided for wholly disordered and partially disordered proteins below.
 
@@ -441,15 +450,15 @@ of relaxed PDBs produced by sampling.
 
 ## Citation
 ```bibtex
-@article {Zhang2026,
-	author = {Zhang, Oufan and Liu, Zi Hao and Forman-Kay, Julie Deborah and Head-Gordon, Teresa},
-	title = {IDPForge: Deep Learning of Proteins with Global and Local Regions of Disorder},
-	elocation-id = {2026.03.25.714313},
+@article {DeCastro2026,
+	author = {De Castro, Stefano and Zhang, Oufan and Liu, Zi Hao and Forman-Kay, Julie D. and Head-Gordon, Teresa},
+	title = {IDPForge: deep learning of proteins with global and local regions of disorder},
+	journal = {Nature Communications},
+	volume = {17},
+	number = {1},
+	pages = {12146},
 	year = {2026},
-	doi = {10.64898/2026.03.25.714313},
-	publisher = {Cold Spring Harbor Laboratory},
-	URL = {https://www.biorxiv.org/content/early/2026/03/27/2026.03.25.714313},
-	eprint = {https://www.biorxiv.org/content/early/2026/03/27/2026.03.25.714313.full.pdf},
-	journal = {bioRxiv}
+	doi = {10.1038/s41467-026-79191-4},
+	URL = {https://www.nature.com/articles/s41467-026-79191-4}
 }
 ```

@@ -141,7 +141,7 @@ class JCoup(Potential):
             self.to(xyz.device)
         # cos (phi - 60 deg)
         phi = get_dih(xyz[:, :-1, 2], xyz[:, 1:, 0], xyz[:, 1:, 1], xyz[:, 1:, 2]) # [B, L]
-        alpha = torch.cos(phi - 2 * math.pi / 3) #phi[:, :, 0] * 0.5 + phi[:, :, 1] * math.sin(2 * math.pi / 3) 
+        alpha = torch.cos(phi - math.pi / 3)
         jc = torch.mean(6.51 * alpha ** 2 - 1.76 * alpha + 1.6, dim=0)
         rand_mask = torch.rand_like(self.mask.float()) < self.rand_mask_prob
         loss = (jc - self.target) ** 2 * self.mask * rand_mask / 2.

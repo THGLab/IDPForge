@@ -99,9 +99,8 @@ except ImportError:
 
 # --- Shared Utility Imports ---
 from utils.smart_scoring import get_smart_threshold
-from idpforge.utils.structure_repair import repair_chirality, fix_histidine_naming
 from idpforge.utils.structure_validation import (
-    validate_structure_post_relax, check_bond_integrity, load_knot_screening,
+    validate_structure_post_relax, repair_chirality, load_knot_screening,
     format_domain_spec
 )
 
@@ -126,7 +125,7 @@ relax_cfg = {
 }
 
 def relax_with_established_method(structure, output_filepath, idr_indices=None, device="cuda:0", verbose=False):
-    """Energy-minimize the model with the AMBER99SB forcefield (folded domains restrained)."""
+    """Energy-minimize the model with the Amber ff14SB forcefield (folded domains restrained)."""
     pdb_name = os.path.splitext(os.path.basename(output_filepath))[0]
     output_dir = os.path.dirname(output_filepath)
 
@@ -212,8 +211,6 @@ def _maybe_renumber_truncated_pool(pool_path, dest_dir, label, verbose=False):
         print(f"  [TRUNC] {label}: renumbered {len(new_files)} conformers +{offset} -> full-length.")
     return renum_dir, new_files
 
-_HIS_RESNAMES = {'HIS', 'HID', 'HIE', 'HIP'}
-
 
 # --- Shared post-stitch relax + validation ---
 def _relax_repair_validate(raw, out_path, region_resids, gate_ctx, expected_knot_type,
@@ -248,30 +245,11 @@ def _relax_repair_validate(raw, out_path, region_resids, gate_ctx, expected_knot
 
     # Post-relax repair + re-relax
     needs_rerelax = False
-    try:
-        chk_pdb = PDBFile(out_path)
-        broken = check_bond_integrity(chk_pdb.topology, chk_pdb.positions)
-        his_resids = {b['resid'] for b in broken
-                      if b['resname'] in _HIS_RESNAMES or b.get('resname2', '') in _HIS_RESNAMES}
-    except Exception:
-        his_resids = set()
-
     n_chiral = repair_chirality(out_path, verbose=False)
     if n_chiral > 0:
         needs_rerelax = True
         if verbose:
             print(f"       [REPAIR] Flipped {n_chiral} D-isomer(s).")
-
-    if his_resids:
-        try:
-            n_his = fix_histidine_naming(out_path, his_resids, verbose=False)
-            if n_his and n_his > 0:
-                needs_rerelax = True
-                if verbose:
-                    print(f"       [REPAIR] Fixed {n_his} HIS naming(s).")
-        except Exception as e:
-            if verbose:
-                print(f"       [ERROR] HIS naming fix failed: {e}")
 
     if needs_rerelax:
         rep2 = load_pdb_structure(out_path, pdb_parser, verbose=verbose)
@@ -795,7 +773,6 @@ def process_protein(protein_id, labeled_db, id_to_pdb_path, conformer_root_dir, 
                 _entry['files'] = _new_files
 
     region_resids = build_region_resids(ldr_infos)
-    _HIS_RESNAMES = {'HIS', 'HID', 'HIE', 'HIP'}
 
     # --- Folded-domain curvature gate setup ---
     curv_ratio = kwargs.get('fold_curv_ratio', getattr(cfg, 'STITCH_FOLD_CURV_RATIO', 0.0)) or 0.0

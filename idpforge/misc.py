@@ -264,14 +264,10 @@ def output_to_pdb(
         from openmm.app import PDBFile as OMMPDBFile
         from idpforge.utils.relax import relax_protein
         from idpforge.utils.structure_validation import (
-            validate_structure_post_relax, check_bond_integrity,
+            validate_structure_post_relax, repair_chirality,
             _check_fold_curvature, _check_junction_curvature,
         )
-        from idpforge.utils.structure_repair import (
-            repair_chirality, fix_histidine_naming,
-        )
 
-        _HIS_RESNAMES = {'HIS', 'HID', 'HIE', 'HIP'}
         device_str = "cuda" if torch.cuda.is_available() else "cpu"
         relaxed_files = []
         validate_attempt = 0
@@ -308,32 +304,12 @@ def output_to_pdb(
             # --- Pre-validation: Structural Repair ---
             needs_rerelax = False
 
-            # 1a. Bond integrity -> find broken HIS residues
-            chk = None
-            try:
-                chk = OMMPDBFile(relaxed_path)
-                broken = check_bond_integrity(chk.topology, chk.positions)
-                his_resids = {b['resid'] for b in broken
-                              if b['resname'] in _HIS_RESNAMES
-                              or b.get('resname2', '') in _HIS_RESNAMES}
-            except Exception:
-                his_resids = set()
-            finally:
-                if chk is not None:
-                    del chk
-
-            # 1b. Chirality repair
+            # Chirality repair
             n_chiral = repair_chirality(relaxed_path)
             if n_chiral > 0:
                 if verbose:
                     print(f"       [REPAIR] Flipped {n_chiral} D-isomer(s)", flush=True)
                 needs_rerelax = True
-
-            # 1c. HIS naming fix
-            if his_resids:
-                n_his = fix_histidine_naming(relaxed_path, his_resids)
-                if n_his > 0:
-                    needs_rerelax = True
 
             # --- Re-relax if repairs applied ---
             if needs_rerelax:
