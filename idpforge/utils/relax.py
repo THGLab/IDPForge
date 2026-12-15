@@ -3,23 +3,90 @@
 # Copyright 2021 DeepMind Technologies Limited
 
 import gc
+import io
 import logging
 import os
 import time
 import numpy as np
 from openfold.np import residue_constants, protein
-from openfold.np.relax import relax
+from openfold.np.relax import relax, amber_minimize
+from openfold.np.relax import utils as relax_utils
+import openmm
+from openmm import app as openmm_app
 from openmm import OpenMMException
 
 logging.basicConfig()
 logger = logging.getLogger(__file__)
 logger.setLevel(level=logging.INFO)
 
+FORCEFIELDS = {"amber99sb": "amber99sb.xml", "ff14sb": "amber14/protein.ff14SB.xml"}
+_forcefield = FORCEFIELDS["ff14sb"]  # set by relax_protein from the relax config's "forcefield"
+
+
+def _openmm_minimize(pdb_str, max_iterations, tolerance, stiffness,
+        restraint_set, exclude_residues, use_gpu):
+    """OpenFold's restrained minimization, run with the force field relax_protein selected."""
+    pdb = openmm_app.PDBFile(io.StringIO(pdb_str))
+    force_field = openmm_app.ForceField(_forcefield)
+    system = force_field.createSystem(pdb.topology, constraints=openmm_app.HBonds)
+    if stiffness > 0 * amber_minimize.ENERGY / (amber_minimize.LENGTH ** 2):
+        amber_minimize._add_restraints(system, pdb, stiffness, restraint_set, exclude_residues)
+
+    integrator = openmm.LangevinIntegrator(0, 0.01, 0.0)
+    platform = openmm.Platform.getPlatformByName("CUDA" if use_gpu else "CPU")
+    simulation = openmm_app.Simulation(pdb.topology, system, integrator, platform)
+    simulation.context.setPositions(pdb.positions)
+
+    ret = {}
+    state = simulation.context.getState(getEnergy=True, getPositions=True)
+    ret["einit"] = state.getPotentialEnergy().value_in_unit(amber_minimize.ENERGY)
+    ret["posinit"] = state.getPositions(asNumpy=True).value_in_unit(amber_minimize.LENGTH)
+    simulation.minimizeEnergy(maxIterations=max_iterations, tolerance=tolerance)
+    state = simulation.context.getState(getEnergy=True, getPositions=True)
+    ret["efinal"] = state.getPotentialEnergy().value_in_unit(amber_minimize.ENERGY)
+    ret["pos"] = state.getPositions(asNumpy=True).value_in_unit(amber_minimize.LENGTH)
+    ret["min_pdb"] = amber_minimize._get_pdb_string(simulation.topology, state.getPositions())
+    return ret
+
+
+# OpenFold fixes its minimizer to amber99sb; the version above takes the force field from the relax config
+amber_minimize._openmm_minimize = _openmm_minimize
+
+
+def _process(self, *, prot, cif_output=False):
+    """OpenFold's AmberRelaxation.process, writing the last minimization's own atom names with its coordinates."""
+    out = amber_minimize.run_pipeline(
+        prot=prot, max_iterations=self._max_iterations, tolerance=self._tolerance,
+        stiffness=self._stiffness, exclude_residues=self._exclude_residues,
+        max_outer_iterations=self._max_outer_iterations, use_gpu=self._use_gpu)
+    rmsd = np.sqrt(np.sum((out["posinit"] - out["pos"]) ** 2) / out["posinit"].shape[0])
+    debug_data = {"initial_energy": out["einit"], "final_energy": out["efinal"],
+                  "attempts": out["min_attempts"], "rmsd": rmsd}
+    # for histidine tautomers
+    fresh = amber_minimize.clean_protein(prot)
+    if sum(line.startswith(("ATOM", "HETATM")) for line in fresh.splitlines()) != len(out["pos"]):
+        raise ValueError("The number of positions must match the number of atoms")
+    min_pdb = relax_utils.overwrite_b_factors(out["min_pdb"], prot.b_factors)
+    relax_utils.assert_equal_nonterminal_atom_types(protein.from_pdb_string(min_pdb).atom_mask, prot.atom_mask)
+    violations = out["structural_violations"]["total_per_residue_violations_mask"]
+    min_pdb = protein.add_pdb_headers(prot, min_pdb)
+    output = protein.to_modelcif(protein.from_pdb_string(min_pdb)) if cif_output else min_pdb
+    return output, debug_data, violations
+
+
+relax.AmberRelaxation.process = _process
+
 ring_AA = {residue_constants.restypes.index(a) for a in ["F", "Y", "W", "H", "P"]}
 
 
 def relax_protein(config, model_device, unrelaxed_protein,
         output_dir, pdb_name, viol_threshold=0.02, viol_mask=None):
+    global _forcefield
+    config = dict(config)
+    name = str(config.pop("forcefield", "ff14SB"))
+    if name.lower() not in FORCEFIELDS:
+        raise ValueError(f"relax forcefield must be amber99sb or ff14SB, got {name}")
+    _forcefield = FORCEFIELDS[name.lower()]
     amber_relaxer = relax.AmberRelaxation(
         use_gpu=(model_device != "cpu"), **config,
     )

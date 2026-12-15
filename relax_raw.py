@@ -25,7 +25,6 @@ from idpforge.utils.relax import relax_protein
 
 sys.stdout.reconfigure(line_buffering=True)
 
-_HIS_RESNAMES = {'HIS', 'HID', 'HIE', 'HIP'}
 
 
 def main():
@@ -117,37 +116,16 @@ def main():
             continue
 
         from openmm.app import PDBFile as OMMPDBFile
-        from idpforge.utils.structure_validation import (
-            validate_structure_post_relax, check_bond_integrity,
-        )
-        from idpforge.utils.structure_repair import (
-            repair_chirality, fix_histidine_naming,
-        )
+        from idpforge.utils.structure_validation import validate_structure_post_relax, repair_chirality
 
         needs_rerelax = False
 
-        # 1a. Bond integrity -> find broken HIS residues
-        try:
-            chk = OMMPDBFile(relaxed_path)
-            broken = check_bond_integrity(chk.topology, chk.positions)
-            his_resids = {b['resid'] for b in broken
-                          if b['resname'] in _HIS_RESNAMES
-                          or b.get('resname2', '') in _HIS_RESNAMES}
-        except Exception:
-            his_resids = set()
-
-        # 1b. Chirality repair
+        # Chirality repair
         n_chiral = repair_chirality(relaxed_path)
         if n_chiral > 0:
             if args.verbose:
                 print(f"       [REPAIR] Flipped {n_chiral} D-isomer(s)", flush=True)
             needs_rerelax = True
-
-        # 1c. HIS naming fix
-        if his_resids:
-            n_his = fix_histidine_naming(relaxed_path, his_resids)
-            if n_his > 0:
-                needs_rerelax = True
 
         # Re-relax if repairs applied
         if needs_rerelax:

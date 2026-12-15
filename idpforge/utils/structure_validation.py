@@ -118,6 +118,60 @@ def check_chirality(topology, positions):
                 issues.append({"residue": f"{res.name}{res.id}", "volume": vol, "stereo": stereo})
     return issues
 
+
+# Atoms that chirality repair leaves in place; every other atom of the residue moves.
+_CHIRALITY_BACKBONE_ATOMS = {'N', 'H', 'H1', 'H2', 'H3', 'CA', 'HA2', 'HA3', 'C', 'O', 'OXT'}
+
+
+def _mirror(normal):
+    """Householder matrix reflecting across the plane through the origin with this normal."""
+    u = normal / np.linalg.norm(normal)
+    return np.eye(3) - 2.0 * np.outer(u, u)
+
+
+def repair_chirality(pdb_path, verbose=False):
+    """Restore L at every D-amino acid of a PDB in place (HA mirrored, side chain rotated about CA-N); returns the count."""
+    from openmm.app import PDBFile as OMMPDBFile
+
+    pdb = OMMPDBFile(pdb_path)
+    pos = np.asarray(pdb.positions.value_in_unit(unit.angstrom), dtype=np.float64)
+    flagged = []
+    for res in pdb.topology.residues():
+        if res.name == 'GLY':
+            continue
+        a = {atom.name: atom.index for atom in res.atoms() if atom.name in ('N', 'CA', 'C', 'CB')}
+        if len(a) == 4 and float(np.dot(np.cross(pos[a['N']] - pos[a['CA']], pos[a['C']] - pos[a['CA']]),
+                                        pos[a['CB']] - pos[a['CA']])) < 1.0:
+            flagged.append((res.chain.id, res.id))
+    if not flagged:
+        return 0
+
+    with open(pdb_path) as f:
+        lines = f.readlines()
+    residues = {key: {} for key in flagged}
+    for i, line in enumerate(lines):
+        if line.startswith('ATOM') and (line[21], line[22:26].strip()) in residues:
+            xyz = np.array([float(line[30:38]), float(line[38:46]), float(line[46:54])])
+            residues[(line[21], line[22:26].strip())][line[12:16].strip()] = (i, xyz)
+
+    for key, atoms in residues.items():
+        n, ca, c, cb = (atoms[k][1] for k in ('N', 'CA', 'C', 'CB'))
+        mirror = _mirror(np.cross(n - ca, c - ca))
+        rotate = mirror @ _mirror(np.cross(n - ca, cb - ca))
+        moved = [name for name in atoms if name not in _CHIRALITY_BACKBONE_ATOMS]
+        for name in moved:
+            i, xyz = atoms[name]
+            new = ca + (mirror if name == 'HA' else rotate) @ (xyz - ca)
+            lines[i] = f"{lines[i][:30]}{new[0]:8.3f}{new[1]:8.3f}{new[2]:8.3f}{lines[i][54:]}"
+        if verbose:
+            print(f"       [REPAIR] Restored L-form: {lines[atoms['CA'][0]][17:20]} {key[1]} ({len(moved)} atoms moved)",
+                  flush=True)
+
+    with open(pdb_path, 'w') as f:
+        f.writelines(lines)
+    return len(flagged)
+
+
 # Max heavy-atom covalent bond length
 _COVALENT_CUTOFF = 2.0
 

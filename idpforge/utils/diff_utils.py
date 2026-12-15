@@ -27,7 +27,9 @@ def align_coords(crd1, crd2, atom_mask):
     # Mask coordinates (B, N, 3)
     crd1_masked = crd1[..., 1, :] * atom_mask[..., None]
     crd2_masked = crd2[..., 1, :] * atom_mask[..., None]
-    mask_sums = atom_mask.sum(axis=1, keepdims=True)  
+    mask_sums = atom_mask.sum(axis=1, keepdims=True)
+    if not (mask_sums > 0).all():
+        raise ValueError(f"align_coords: rows {np.where(mask_sums[:, 0] == 0)[0].tolist()} have no residue to align on")
     centroid1 = crd1_masked.sum(axis=1) / mask_sums  # (B, 3)
     centroid2 = crd2_masked.sum(axis=1) / mask_sums  # (B, 3)
 
@@ -35,20 +37,16 @@ def align_coords(crd1, crd2, atom_mask):
     centered1 = crd1_masked - centroid1[:, None, :]
     centered2 = crd2_masked - centroid2[:, None, :]
     covariances = np.einsum("bni,bnj->bij", centered1, centered2)
-    try:
-        # Singular Value Decomposition (SVD)
-        U, _, Vt = np.linalg.svd(covariances)  # U, Vt: (B, 3, 3)
-        align_rots = np.einsum("bij,bjk->bik", U, Vt)  # (B, 3, 3)
+    # Singular Value Decomposition (SVD)
+    U, _, Vt = np.linalg.svd(covariances)  # U, Vt: (B, 3, 3)
+    align_rots = np.einsum("bij,bjk->bik", U, Vt)  # (B, 3, 3)
 
-        # Ensure right-handed coordinate systems
-        determinants = np.linalg.det(align_rots)  # (B,)
-        U[:, :, -1] *= np.where(determinants < 0, -1, 1)[:, None]
-        align_rots = np.einsum("bij,bjk->bik", U, Vt)
-        R = scipy_R.from_matrix(align_rots).as_matrix().reshape(-1, 3, 3)    
-        rotated = np.einsum("bij,bnmj->bnmi", R, crd2 - centroid2[:, None, None, :])
-    except np.linalg.LinAlgError:
-        print("SVG not converged; rotation not applied")
-        rotated = crd2 - centroid2[:, None, None, :]
+    # Ensure right-handed coordinate systems
+    determinants = np.linalg.det(align_rots)  # (B,)
+    U[:, :, -1] *= np.where(determinants < 0, -1, 1)[:, None]
+    align_rots = np.einsum("bij,bjk->bik", U, Vt)
+    R = scipy_R.from_matrix(align_rots).as_matrix().reshape(-1, 3, 3)
+    rotated = np.einsum("bij,bnmj->bnmi", R, crd2 - centroid2[:, None, None, :])
 
     return rotated + centroid1[:, None, None, :]
 
@@ -75,44 +73,37 @@ def get_noise_schedule(T, noiseT, noise1, schedule_type="linear"):
 
     return noise_schedules[schedule_type]
     
-def get_mu_xt_x0(xt, px0, t, beta_schedule, alphabar_schedule, eps=1e-6):
-    """Given xt, predicted x0 and timestep t, give mu of x(t-1)."""
-    sigma = (
-        (1 - alphabar_schedule[t - 2]) / (1 - alphabar_schedule[t - 1])
-    ) * beta_schedule[t - 1]
-    
-    xt_ca = xt[..., 1, :]
-    px0_ca = px0[..., 1, :]
+def reverse_coeffs(alphabar, t, stride):
+    """Posterior coefficients (a, b, sigma) for the step from the training state of label t to that of label t - stride."""
+    now, next = alphabar[t + 1], alphabar[max(t + 1 - stride, 0)]
+    beta = 1 - now / next
+    a = np.sqrt(next) * beta / (1 - now)
+    b = np.sqrt(1 - beta) * (1 - next) / (1 - now)
+    sigma = (1 - next) / (1 - now) * beta
+    return a, b, sigma
 
-    a = ((np.sqrt(alphabar_schedule[t - 2] + eps) * beta_schedule[t - 1])
-        / (1 - alphabar_schedule[t - 1])) * px0_ca
-        
-    b = ((np.sqrt(1 - beta_schedule[t - 1] + eps)
-            * (1 - alphabar_schedule[t - 2])) / (1 - alphabar_schedule[t - 1])
-    ) * xt_ca
 
-    mu = a + b
+def get_mu_xt_x0(xt, px0, coeffs):
+    """Given xt, predicted x0 and the posterior coefficients, give mu and variance of the CA at the next step."""
+    a, b, sigma = coeffs
+    mu = a * px0[..., 1, :] + b * xt[..., 1, :]
 
     return mu, sigma
 
 def get_next_ca(
     xt,
     px0,
-    t,
     diffusion_mask,
     crd_scale,
-    beta_schedule,
-    alphabar_schedule,
+    coeffs,
     noise_scale=1.0,
 ):
-    """Given full-atom x0 prediction (coordinates), diffuse to x(t-1)."""
+    """Given full-atom x0 prediction (coordinates), diffuse to the next step."""
     L = len(xt)
     px0 = px0 * crd_scale
     xt = xt * crd_scale
 
-    mu, sigma = get_mu_xt_x0(
-        xt, px0, t, beta_schedule=beta_schedule, alphabar_schedule=alphabar_schedule
-    )
+    mu, sigma = get_mu_xt_x0(xt, px0, coeffs)
     sampled_crds = np.random.normal(mu, np.sqrt(sigma * noise_scale))
     delta = sampled_crds - xt[..., 1, :]
 
@@ -123,8 +114,8 @@ def get_next_ca(
     out_crds = xt + delta[..., None, :]
     return delta / crd_scale
 
-def get_next_frames(xt, px0, t, diffuser, diffusion_mask, noise_scale=1.0):
-    """Get updated frames at t-1 using IGSO(3) score-based reverse diffusion."""
+def get_next_frames(xt, px0, t, dt, diffuser, diffusion_mask, noise_scale=1.0):
+    """Get updated frames one step of size dt earlier using IGSO(3) score-based reverse diffusion."""
     B, L = xt.shape[:2]
     R_0 = rigid_from_3_points_np(px0).reshape(-1, 3, 3)
     R_t = rigid_from_3_points_np(xt).reshape(-1, 3, 3)
@@ -137,17 +128,13 @@ def get_next_frames(xt, px0, t, diffuser, diffusion_mask, noise_scale=1.0):
         if np.any(bad):
             R[bad] = np.eye(3)
 
-    try:
-        R_0 = scipy_R.from_matrix(R_0).as_matrix().reshape(B, L, 3, 3)
-        R_t = scipy_R.from_matrix(R_t).as_matrix().reshape(B, L, 3, 3)
-    except np.linalg.LinAlgError:
-        print("SVD not converged in get_next_frames; rotation not applied")
-        return xt.copy(), np.tile(np.identity(3), (B, L, 1, 1))
+    R_0 = scipy_R.from_matrix(R_0).as_matrix().reshape(B, L, 3, 3)
+    R_t = scipy_R.from_matrix(R_t).as_matrix().reshape(B, L, 3, 3)
     all_rot_transitions = np.tile(np.identity(3), (B, L, 1, 1))
   
     # Sample next frame for each residue
     dr = diffuser.so3_diffuser.reverse_sample_vectorized(
-        R_t, R_0, t,
+        R_t, R_0, t, dt,
         noise_level=noise_scale,
     )
     all_rot_transitions[diffusion_mask, :, :] = dr[diffusion_mask, :, :]
@@ -162,20 +149,13 @@ def get_next_frames(xt, px0, t, diffuser, diffusion_mask, noise_scale=1.0):
 def get_next_chi_angles(
     xt,
     px0,
-    t,
     diffusion_mask,
-    beta_schedule,
-    alphabar_schedule,
+    coeffs,
     noise_scale=1.0,
-    eps=1e-6
 ):
-    """Given full-atom x0 prediction (sidechain torsions), diffuse to x(t-1)."""
-    sigma = (
-        (1 - alphabar_schedule[t - 2]) / (1 - alphabar_schedule[t - 1])
-    ) * beta_schedule[t - 1]
-    mu = ((np.sqrt(alphabar_schedule[t - 2] + eps) * beta_schedule[t - 1]) 
-          / (1 - alphabar_schedule[t - 1])) * px0 + ((np.sqrt(1 - beta_schedule[t - 1] + eps)
-            * (1 - alphabar_schedule[t - 2])) / (1 - alphabar_schedule[t - 1])) * xt
+    """Given full-atom x0 prediction (sidechain torsions), diffuse to the next step."""
+    a, b, sigma = coeffs
+    mu = a * px0 + b * xt
 
     sampled_tors = np.mod(np.random.normal(mu, np.sqrt(sigma * noise_scale)) + np.pi, 2 * np.pi) - np.pi
 
@@ -332,7 +312,6 @@ class IGSO3:
                 max_sigma=self.max_sigma,
                 num_omega=self.num_omega
             )
-        self.step_size = 1 / self.T
 
     def save_igso3(self, cache_file):
         with open(cache_file, "wb") as handle:
@@ -451,8 +430,8 @@ class IGSO3:
         return perturbed_crds, R_perturbed
 
 
-    def reverse_sample_vectorized(self, R_t, R_0, t, noise_level, eps=1e-6):
-        """Sample a rotation at the previous time step using an IGSO3 score approximation."""
+    def reverse_sample_vectorized(self, R_t, R_0, t, dt, noise_level, eps=1e-6):
+        """Sample a rotation one step of size dt earlier using an IGSO3 score approximation."""
         # rotation vector from r_t to r_0
         B, L = R_0.shape[:2]
         R_0t = np.einsum("...ij,...kj->...ik", R_t, R_0).reshape(-1, 3, 3)
@@ -460,11 +439,7 @@ class IGSO3:
         bad = np.isnan(R_0t).any(axis=(-2, -1))
         if np.any(bad):
             R_0t[bad] = np.eye(3)
-        try:
-            R_0t_rotvec = scipy_R.from_matrix(R_0t).as_rotvec() # shape *, 3
-        except np.linalg.LinAlgError:
-            print("SVD not converged in reverse_sample; rotation not applied")
-            return np.tile(np.identity(3), (B, L, 1, 1))
+        R_0t_rotvec = scipy_R.from_matrix(R_0t).as_rotvec() # shape *, 3
      
         # Approximate the score based on the prediction of R0.
         Omega = np.linalg.norm(R_0t_rotvec, axis=-1)
@@ -480,10 +455,10 @@ class IGSO3:
         Z = np.random.normal(np.zeros((B * L, 3)), 1)
         Z *= noise_level
 
-        Delta_r = (rot_g**2) * self.step_size * Score_approx
+        Delta_r = (rot_g**2) * dt * Score_approx
     
         # Sample perturbation from the discretized SDE
-        Perturb_tangent = Delta_r + rot_g * np.sqrt(self.step_size) * Z # B * L, 3
+        Perturb_tangent = Delta_r + rot_g * np.sqrt(dt) * Z # B * L, 3
         Perturb = Exp(Perturb_tangent).reshape(B, L, 3, 3)
         return Perturb
 
@@ -578,12 +553,15 @@ class Denoiser:
         self,
         ntsteps,
         diffuser,
-        noise_scale_ca=0.2,
+        noise_scale_ca=1.,
         final_noise_scale_ca=1.,
         noise_scale_frame=1,
-        final_noise_scale_frame=0,
+        final_noise_scale_frame=1,
     ):
+        if diffuser.T % ntsteps:
+            raise ValueError(f"the training steps ({diffuser.T}) must be divisible by the sampling steps ({ntsteps})")
         self.T = ntsteps
+        self.stride = diffuser.T // ntsteps
         self.diffuser = diffuser
         self.crd_scale = diffuser.crd_scale
 
@@ -599,12 +577,9 @@ class Denoiser:
             noise_scale_frame,
             "constant" if final_noise_scale_frame == 0 else "linear"
         )
-        self.trans_betabar = linear_beta_schedule(diffuser.T, diffuser.eucl_diffuser.schedule_param[0], 
-                diffuser.eucl_diffuser.schedule_param[1], ntsteps)
-        self.tor_betabar = linear_beta_schedule(diffuser.T, diffuser.tor_diffuser.schedule_param[0], 
-                diffuser.tor_diffuser.schedule_param[1], ntsteps)
-        self.trans_alphabar = np.cumprod(1 - self.trans_betabar, axis=0)
-        self.tor_alphabar = np.cumprod(1 - self.tor_betabar, axis=0)
+        # alphabar of the training states 0..T; entry 0 is the clean structure
+        self.trans_alphabar = np.r_[1.0, np.cumprod(1 - diffuser.eucl_diffuser.beta_schedule[:diffuser.T])]
+        self.tor_alphabar = np.r_[1.0, np.cumprod(1 - diffuser.tor_diffuser.beta_schedule[:diffuser.T])]
         
     def init_samples(self, sequences, crd_scale=None, device=torch.device("cpu")):
         xyzs = []
@@ -645,11 +620,9 @@ class Denoiser:
         ca_deltas = get_next_ca(
             x_t,
             px_0,
-            int(t * self.T / self.diffuser.T),
             diffusion_mask,
             crd_scale=self.crd_scale,
-            beta_schedule=self.trans_betabar,
-            alphabar_schedule=self.trans_alphabar,
+            coeffs=reverse_coeffs(self.trans_alphabar, int(t), self.stride),
             noise_scale=noise_scale_ca,
         )
 
@@ -658,7 +631,8 @@ class Denoiser:
         crds_next, frames = get_next_frames(
             x_t,
             px_0,
-            t,
+            int(t) + 1,
+            self.stride / self.diffuser.T,
             self.diffuser,
             diffusion_mask,
             noise_scale=noise_scale_frame,
@@ -670,11 +644,9 @@ class Denoiser:
         torsion_next = get_next_chi_angles(
             tor_t,
             ptor_0,
-            int(t * self.T / self.diffuser.T),
             torsion_diffusion_mask,
-            self.tor_betabar,
-            self.tor_alphabar,
-            noise_scale_ca
+            reverse_coeffs(self.tor_alphabar, int(t), self.stride),
+            noise_scale_ca,
         )
         torsion_next = np.stack((np.sin(torsion_next), np.cos(torsion_next)), axis=-1)
  

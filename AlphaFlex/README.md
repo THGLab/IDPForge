@@ -99,8 +99,8 @@ Generates `X` validated conformers (Default `X` = 10) for each IDR template crea
 
 The pipeline loops through three phases until the target is met or max attempts are exhausted:
 
-1. **Generate + Relax**: Calls `sample_ldr.py` to produce diffusion conformers, which are immediately relaxed via AMBER minimization (relax config loaded from `configs/sample.yml`).
-2. **Repair**: Checks each relaxed structure for D-amino acids (chirality) and broken HIS ring bonds. Applies fixes and re-relaxes if any repairs were made.
+1. **Generate + Relax**: Calls `sample_ldr.py` to produce diffusion conformers, which are immediately relaxed via AMBER minimization (Amber ff14SB by default; relax config loaded from `configs/sample.yml`).
+2. **Repair**: Checks each relaxed structure for D-amino acids (chirality). Restores the L-form and re-relaxes if any repairs were made.
 3. **Validate**: Runs unified validation checking chirality, bond integrity, clash score (adaptive smart threshold), and backbone topology (knot detection). Passing structures are renamed to `N_validated.pdb`.
 
 State is persisted to `.step3_state.json` after each round, enabling recovery from cluster preemption. Orphaned relaxed files from killed runs are automatically recovered on restart.
@@ -127,7 +127,7 @@ Assembles full-length protein models from the per-IDR conformer pools generated 
 5. Overwrite the original structure with the IDPForge predicted structure from those 11 residues onwards. Repeat steps 1-5 until all folded and disordered domains are stitched into a full structure. 
 6. Pre-relax repair: check and flip any D-amino acids in the stitched structure.
 7. Minimize the fully stitched structure via AMBER (ff14SB) with harmonic restraints on folded domains, allowing IDRs and junction regions to relax freely. Discard if relaxation fails.
-8. Post-relax repair: check for D-amino acids and broken HIS ring bonds introduced during relaxation. Apply fixes and re-relax if any repairs were made. Discard if re-relax fails.
+8. Post-relax repair: check for D-amino acids introduced during relaxation. Restore the L-form and re-relax if any repairs were made. Discard if re-relax fails.
 9. Validate via unified checks: chirality, bond integrity, clash score (adaptive smart threshold), and backbone topology (knot detection). Discard any structures that fail.
 10. Combine all valid conformers into a single multi-model ensemble PDB.
 

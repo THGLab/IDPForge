@@ -45,12 +45,13 @@ diffuse:
   inference_steps: 40
   tseed: 49
   euclid_b0: 0.01
-  euclid_bT: 0.06
+  euclid_bT: 0.08
   torsion_b0: 0.01
   torsion_bT: 0.06
 relax:
-  max_iterations: 0
+  forcefield: ff14SB  # amber99sb or ff14SB
+  max_iterations: 5000
   tolerance: 10.0
   stiffness: 10.0
-  max_outer_iterations: 20
+  max_outer_iterations: 10
   exclude_residues: []
